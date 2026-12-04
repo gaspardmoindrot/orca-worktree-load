@@ -8,7 +8,7 @@ import { Sampler, type Settings } from './sampler'
 import { BIN, system } from './system'
 import { buildView, statusBar } from './view'
 
-const DEFAULTS = { intervalSeconds: 5, dockerSeconds: 30, includeOtherCheckouts: true }
+const DEFAULTS = { intervalSeconds: 5, dockerSeconds: 30, includeOtherCheckouts: true, remoteSeconds: 15 }
 
 let sampler: Sampler | null = null
 let timer: ReturnType<typeof setTimeout> | undefined
@@ -22,12 +22,13 @@ async function readSettings(orca: OrcaWorkerApi): Promise<Settings> {
     const value = await orca.settings.get(key).catch(() => null)
     return typeof value === typeof DEFAULTS[key] ? (value as (typeof DEFAULTS)[K]) : DEFAULTS[key]
   }
-  const [intervalSeconds, dockerSeconds, includeOtherCheckouts] = await Promise.all([
+  const [intervalSeconds, dockerSeconds, includeOtherCheckouts, remoteSeconds] = await Promise.all([
     read('intervalSeconds'),
     read('dockerSeconds'),
-    read('includeOtherCheckouts')
+    read('includeOtherCheckouts'),
+    read('remoteSeconds')
   ])
-  return { intervalSeconds: Math.min(300, Math.max(2, intervalSeconds)), dockerSeconds, includeOtherCheckouts }
+  return { intervalSeconds: Math.min(300, Math.max(2, intervalSeconds)), dockerSeconds, includeOtherCheckouts, remoteSeconds: remoteSeconds > 0 ? Math.max(5, remoteSeconds) : 0 }
 }
 
 async function listWorktrees(orca: OrcaWorkerApi): Promise<OrcaWorktree[]> {
@@ -35,7 +36,7 @@ async function listWorktrees(orca: OrcaWorkerApi): Promise<OrcaWorktree[]> {
     const { workspaces } = await orca.host.call('workspace.list')
     return workspaces
       .filter((w) => w.kind === 'worktree' && w.path)
-      .map((w) => ({ id: w.id, name: w.name, project: w.project ?? null, path: w.path, branch: w.branch }))
+      .map((w) => ({ id: w.id, name: w.name, project: w.project ?? null, path: w.path, branch: w.branch, hostId: w.hostId ?? null }))
   } catch (error) {
     orca.log(`workspace.list failed: ${error instanceof Error ? error.message : String(error)}`)
     return []
@@ -79,8 +80,10 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('load.get', async () => own.last ?? (await tick(orca, own)))
   orca.panels.handle('load.stop', async ({ keys }) => {
-    const result = await own.stop(keys)
-    orca.log(`stopped ${keys.join(', ')}: ${result.processes} processes, ${result.containers} containers${result.failed.length ? `; failed: ${result.failed.join('; ')}` : ''}`)
+    const remoteKeys = keys.filter((k) => own.remote.owns(k))
+    const [local, remote] = await Promise.all([own.stop(keys.filter((k) => !own.remote.owns(k))), own.remote.stop(remoteKeys)])
+    const result = { processes: local.processes, containers: local.containers, terminals: remote.terminals, failed: [...local.failed, ...remote.failed] }
+    orca.log(`stopped ${keys.join(', ')}: ${result.processes} processes, ${result.containers} containers, ${result.terminals} remote terminals${result.failed.length ? `; failed: ${result.failed.join('; ')}` : ''}`)
     await tick(orca, own).catch(() => undefined)
     return result
   })

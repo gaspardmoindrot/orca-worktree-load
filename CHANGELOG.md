@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Linux: processes are read from `ps` and `/proc` (working directory, memory, pressure); Orca's own processes are recognised there too.
+- Other hosts: worktrees on paired Orca servers, including ones Orca runs over SSH, each measured by its server through Orca's CLI, with a Stop that ends the worktree's terminals there. New setting **Read other hosts every (seconds)**, 0 turns it off.
+- Worktrees of other hosts no longer show up as idle local worktrees.
+
+Same access as before. 15 tests.
+
 ## 0.6.0
 
 - No more notifications. Memory pressure still shows in the status bar, orange or red.

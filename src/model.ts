@@ -1,10 +1,12 @@
+import type { RemoteHost } from './remote'
+
 // Pure logic, no I/O: parse what ps, top, lsof and docker print, decide which worktree owns each
 // process, and add it up per worktree. The sampler feeds it; the tests call it directly.
 
 export type Proc = { pid: number; ppid: number; cpuSeconds: number; rss: number; command: string }
 
 /** A worktree as Orca's `workspace.list` gives it. */
-export type OrcaWorktree = { id: string; name: string; project: string | null; path: string; branch: string | null }
+export type OrcaWorktree = { id: string; name: string; project: string | null; path: string; branch: string | null; hostId?: string | null }
 
 /** `shared`: tools that serve more than one worktree (tmux, build daemons, apps). Stop leaves
  *  them and shells alone. */
@@ -54,6 +56,21 @@ export function parseSize(s: string): number {
   return Math.round(Number(m[1]) * { B: 1, K: 2 ** 10, M: 2 ** 20, G: 2 ** 30, T: 2 ** 40 }[unit])
 }
 
+/** Linux `/proc/meminfo`: total and available bytes, null when unreadable. */
+export function parseMeminfo(out: string): { total: number; available: number } | null {
+  const kb = (name: string) => Number(new RegExp(`^${name}:\\s+(\\d+) kB`, 'm').exec(out)?.[1] ?? NaN) * 1024
+  const total = kb('MemTotal')
+  const available = kb('MemAvailable')
+  return Number.isFinite(total) && Number.isFinite(available) ? { total, available } : null
+}
+
+/** Linux PSI `/proc/pressure/memory`: share of the last 10 s some tasks stalled on memory. */
+export function parsePressure(out: string): 'normal' | 'warning' | 'critical' {
+  const some = Number(/^some avg10=([\d.]+)/m.exec(out)?.[1] ?? 0)
+  const full = Number(/^full avg10=([\d.]+)/m.exec(out)?.[1] ?? 0)
+  return full >= 10 || some >= 40 ? 'critical' : some >= 10 ? 'warning' : 'normal'
+}
+
 /** `lsof -a -d cwd -Fn ...`: lines "p<pid>", "fcwd", "n<path>". */
 export function parseLsof(out: string): Map<number, string> {
   const cwds = new Map<number, string>()
@@ -93,7 +110,7 @@ export function parseDockerStats(out: string): Map<string, { cpu: number; memory
 
 // Order matters: `claude mcp serve` is an agent, `node …/mcp-server-github` an MCP server.
 const KINDS: [Kind, RegExp][] = [
-  ['shared', /\.app\/Contents\/|(^|\/)(tmux|screen|ssh-agent|gpg-agent|watchman)(\s|$)|GradleDaemon|turbo(d|\s+daemon)|nx\/.*daemon/i],
+  ['shared', /\.app\/Contents\/|\/opt\/Orca\/|(^|\/)orca-ide(\s|$)|(^|\/)(tmux|screen|ssh-agent|gpg-agent|watchman)(\s|$)|GradleDaemon|turbo(d|\s+daemon)|nx\/.*daemon/i],
   ['agent', /(^|\/)(claude|codex|gemini|opencode|amp|cursor-agent|aider)(\s|$)|@anthropic-ai\/claude-code|claude-code\/cli|@openai\/codex/i],
   ['mcp', /\bmcp\b|mcp-server|server-[a-z-]+\.js|\bmcp\.m?[jt]s\b/i],
   ['test', /\b(vitest|jest|playwright|mocha|pytest|cypress)\b|\bnode --test\b|\.test\.[jt]sx?\b/],
@@ -140,6 +157,16 @@ export type Resolver = {
 /** Docker Desktop's VM: the Virtualization.framework process holds the guest's memory. */
 export const isDockerVmProcess = (command: string) => /com\.apple\.Virtualization\.VirtualMachine|com\.docker\.hyperkit|qemu-system/.test(command)
 
+const ORCA_LINUX = /^\S*\/orca-ide(\s|$)/
+
+/** Orca's main process: the app binary on macOS; on Linux the `orca-ide` whose parent is not one. */
+function isOrcaMain(p: Proc, byPid: ReadonlyMap<number, Proc>): boolean {
+  if (/\/Orca\.app\/Contents\/MacOS\/Orca$/.test(p.command)) return true
+  if (!ORCA_LINUX.test(p.command) || /\s--type=/.test(p.command)) return false
+  const parent = byPid.get(p.ppid)
+  return !parent || !ORCA_LINUX.test(parent.command)
+}
+
 /**
  * Who owns each process, in this order:
  * 1. its working directory lies in a worktree (an Orca one first, any git checkout otherwise);
@@ -152,7 +179,7 @@ export const isDockerVmProcess = (command: string) => /com\.apple\.Virtualizatio
 export function attribute(procs: readonly Proc[], cwds: ReadonlyMap<number, string>, resolver: Resolver, home: string): Map<number, OwnerKey> {
   const byPid = new Map(procs.map((p) => [p.pid, p]))
   const owners = new Map<number, OwnerKey>()
-  const orcaPid = procs.find((p) => /\/Orca\.app\/Contents\/MacOS\/Orca$/.test(p.command))?.pid
+  const orcaPid = procs.find((p) => isOrcaMain(p, byPid))?.pid
   const dockerRunning = procs.some((p) => /\/Docker\.app\//.test(p.command))
 
   const own = (p: Proc): OwnerKey | null => {
@@ -224,6 +251,8 @@ export type Machine = { memoryTotal: number; memoryUsed: number | null; pressure
 export type Snapshot = {
   at: number
   machine: Machine
+  /** Worktrees on other hosts (paired Orca servers), each host's own sample. */
+  hosts?: RemoteHost[]
   worktrees: OwnerLoad[]
   orcaApp: OwnerLoad
   dockerVm: OwnerLoad
