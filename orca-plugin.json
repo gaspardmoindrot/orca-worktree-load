@@ -85,9 +85,9 @@
       {
         "key": "remoteSeconds",
         "title": "Read other hosts every (seconds)",
-        "description": "Worktrees on paired Orca servers, as each server measures them. 0 turns it off.",
+        "description": "Worktrees on paired Orca servers, as each server measures them. Each read asks every server for a process sweep. 0 turns it off.",
         "type": "integer",
-        "default": 15,
+        "default": 60,
         "minimum": 0,
         "maximum": 600
       },

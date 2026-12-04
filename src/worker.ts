@@ -8,7 +8,7 @@ import { Sampler, type Settings } from './sampler'
 import { BIN, system } from './system'
 import { buildView, statusBar } from './view'
 
-const DEFAULTS = { intervalSeconds: 5, dockerSeconds: 30, includeOtherCheckouts: true, remoteSeconds: 15 }
+const DEFAULTS = { intervalSeconds: 5, dockerSeconds: 30, includeOtherCheckouts: true, remoteSeconds: 60 }
 
 let sampler: Sampler | null = null
 let timer: ReturnType<typeof setTimeout> | undefined

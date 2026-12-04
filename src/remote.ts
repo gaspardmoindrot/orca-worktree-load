@@ -16,6 +16,8 @@ export type RemoteWorktree = {
   /** `remote:<environment id>:<worktree id>`: the panel's row key and what Stop takes. */
   key: string
   worktreeId: string
+  /** The paired server that runs it, as `orca environment list` gives its id. */
+  envId: string
   name: string
   repo: string | null
   cpu: number
@@ -59,6 +61,7 @@ export function parseRemoteSnapshot(envId: string, result: Json): { machine: Mac
   const worktrees = list(result.worktrees).map((w) => ({
     key: `remote:${envId}:${str(w.worktreeId)}`,
     worktreeId: str(w.worktreeId),
+    envId,
     name: str(w.worktreeName) || str(w.worktreeId),
     repo: str(w.repoName) || null,
     cpu: num(w.cpu),
@@ -81,6 +84,20 @@ export function parseRemoteSnapshot(envId: string, result: Json): { machine: Mac
 const IDLE_SHELLS_BYTES = 32 * 2 ** 20
 export const isRunningRemote = (w: RemoteWorktree): boolean => w.terminals.length > 0 && (w.memory > IDLE_SHELLS_BYTES || w.cpu >= 1)
 
+/** Servers read at once: each read starts Orca's CLI here and a process sweep on that server. */
+const READ_CONCURRENCY = 3
+const FIRST_WAIT_MS = 3000
+// A real timer, unref'd: it must neither keep the worker alive nor be skipped by a test's fake sleep.
+const delay = (ms: number) => new Promise<void>((resolve) => (setTimeout(resolve, ms) as { unref?: () => void }).unref?.())
+
+async function eachLimited<T>(items: readonly T[], limit: number, run: (item: T) => Promise<void>): Promise<void> {
+  let next = 0
+  const lane = async () => {
+    while (next < items.length) await run(items[next++])
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane))
+}
+
 export class RemoteHosts {
   private hosts = new Map<string, RemoteHost>()
   private environments: { id: string; name: string }[] = []
@@ -88,6 +105,8 @@ export class RemoteHosts {
   private listed = new Map<string, { id: string; name: string }[]>()
   private at = { environments: 0, listed: new Map<string, number>() }
   private running: Promise<void> | null = null
+  /** Bumped by Stop: a read that started before it must not bring the stopped rows back. */
+  private generation = 0
 
   /**
    * Reads every paired Orca server, at most once every `seconds`. Why not `workspace.list`: it
@@ -117,7 +136,8 @@ export class RemoteHosts {
       const first = due.some((e) => !this.hosts.has(`runtime:${e.id}`))
       this.running = this.read(due, now).finally(() => (this.running = null))
       // The first time, wait for the answer; later, never hold the local sample up.
-      if (first) await this.running
+      // A server that does not answer must not hold the first paint for its whole timeout.
+      if (first) await Promise.race([this.running, delay(FIRST_WAIT_MS)])
     }
     return [...this.hosts.values()].sort((a, b) => a.name.localeCompare(b.name))
   }
@@ -129,13 +149,13 @@ export class RemoteHosts {
     const failed: string[] = []
     for (const key of keys) {
       const w = known.get(key)
-      const envId = key.split(':')[1]
-      if (!w || !envId) continue
+      if (!w) continue
       await system
-        .run(BIN.orca, ['terminal', 'stop', '--worktree', `id:${w.worktreeId}`, '--environment', envId, '--json'], { timeout: 30_000 })
+        .run(BIN.orca, ['terminal', 'stop', '--worktree', `id:${w.worktreeId}`, '--environment', w.envId, '--json'], { timeout: 30_000 })
         .then((out) => (terminals += num(cliResult(out).stopped)))
         .catch((error) => failed.push(`${w.name}: ${message(error)}`))
     }
+    this.generation++
     for (const h of this.hosts.values()) if (h.worktrees.some((w) => keys.includes(w.key))) h.at = 0
     return { terminals, failed }
   }
@@ -157,8 +177,8 @@ export class RemoteHosts {
   }
 
   private async read(environments: { id: string; name: string }[], now: number): Promise<void> {
-    await Promise.all(
-      environments.map(async ({ id: envId, name }) => {
+    const generation = this.generation
+    await eachLimited(environments, READ_CONCURRENCY, async ({ id: envId, name }) => {
         const id = `runtime:${envId}`
         const run = (args: string[], timeout: number) => system.run(BIN.orca, [...args, '--environment', envId, '--json'], { timeout })
         try {
@@ -173,6 +193,7 @@ export class RemoteHosts {
               : Promise.resolve()
           const [out] = await Promise.all([run(['diagnostics', 'memory'], 20_000), listing])
           const { machine, worktrees } = parseRemoteSnapshot(envId, cliResult(out))
+          if (generation !== this.generation) return
           const running = worktrees.filter(isRunningRemote)
           const runningIds = new Set(running.map((w) => w.worktreeId))
           this.hosts.set(id, {
@@ -188,7 +209,6 @@ export class RemoteHosts {
           const last = this.hosts.get(id)
           this.hosts.set(id, { id, name, machine: last?.machine ?? null, worktrees: last?.worktrees ?? [], idle: last?.idle ?? [], error: `Not reachable: ${message(error)}`, at: now })
         }
-      })
-    )
+    })
   }
 }

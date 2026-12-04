@@ -306,7 +306,7 @@ function row(r: Row, max: number, ui: UiState): string {
 function section(id: string, title: string, rows: Row[], max: number, ui: UiState, extra = '', value?: string): string {
   if (rows.length === 0 && !extra) return ''
   const total = rows.reduce((n, r) => n + r.bytes, 0)
-  const stopAll = rows.length > 1 ? stopButton(`data-stop-section="${id}"`, `section:${id}`, ui, 'Stop all', `Stop all ${title.toLowerCase()}`) : ''
+  const stopAll = rows.length > 1 ? stopButton(`data-stop-section="${esc(id)}"`, `section:${id}`, ui, 'Stop all', `Stop all ${title.toLowerCase()}`) : ''
   return `<section>
     <div class="sec-head">
       <span class="sec-title">${esc(title)}</span>

@@ -61,7 +61,7 @@ Worktrees that only have open terminals are folded into "N idle worktrees".
 
 ## Other hosts
 
-Worktrees that run on an Orca server paired with this Orca (**Settings → Remote hosts**, including servers Orca runs for you over SSH) get a section of their own under **Other hosts**: the server's memory, and one row per worktree that runs something, heaviest first. The plugin cannot see another machine's processes, so the server measures them itself and the plugin asks it with Orca's CLI every 15 seconds:
+Worktrees that run on an Orca server paired with this Orca (**Settings → Remote hosts**, including servers Orca runs for you over SSH) get a section of their own under **Other hosts**: the server's memory, and one row per worktree that runs something, heaviest first. The plugin cannot see another machine's processes, so the server measures them itself and the plugin asks it with Orca's CLI every 60 seconds, at most 3 servers at once:
 
 - `orca environment list` names the paired servers;
 - `orca diagnostics memory --environment <server>` gives that server's own sample: each worktree's terminals, each with everything it started (agents, MCP servers, dev servers);
@@ -110,7 +110,7 @@ In Orca: **Settings → Plugins → Worktree Load**.
 |---|---|---|
 | Sample every (seconds) | 5 | How often every process is read |
 | Read Docker every (seconds) | 30 | `docker stats` takes about a second and a half; 0 turns Docker off |
-| Read other hosts every (seconds) | 15 | Worktrees on paired Orca servers; 0 turns it off |
+| Read other hosts every (seconds) | 60 | Worktrees on paired Orca servers; 0 turns it off |
 | Count git checkouts Orca does not manage | on | Worktrees made by Claude Code, other tools or by hand, found by their `.git` |
 
 ## Requirements and limits
