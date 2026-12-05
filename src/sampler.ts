@@ -6,7 +6,7 @@
 // Less often:    top every 15 s (footprints), docker ps + stats every `dockerSeconds`,
 //                Orca's worktree list every 15 s.
 // Nothing is written to disk.
-import { cpus, homedir, totalmem, userInfo } from 'node:os'
+import { cpus, freemem, homedir, totalmem, userInfo } from 'node:os'
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import {
@@ -14,6 +14,8 @@ import {
   parseDockerPs,
   parseDockerStats,
   parseLsof,
+  parseMeminfo,
+  parsePressure,
   parsePs,
   parseTop,
   rollUp,
@@ -25,10 +27,11 @@ import {
   type Resolver,
   type Snapshot
 } from './model'
+import { isLocalHost, RemoteHosts } from './remote'
 import { planStop, stillSame } from './stop'
 import { BIN, PS_ARGS, system } from './system'
 
-export type Settings = { intervalSeconds: number; dockerSeconds: number; includeOtherCheckouts: boolean }
+export type Settings = { intervalSeconds: number; dockerSeconds: number; includeOtherCheckouts: boolean; remoteSeconds: number }
 export type StopResult = { processes: number; containers: number; failed: string[] }
 
 type Reading = { seconds: number; at: number }
@@ -49,6 +52,9 @@ export class Sampler {
   private physUsed: number | null = null
   private containers: Container[] = []
   private orcaWorktrees: OrcaWorktree[] = []
+  /** Every workspace Orca lists, local or not: the remote ones are read from their own host. */
+  private allWorkspaces: OrcaWorktree[] = []
+  readonly remote = new RemoteHosts()
   private gitRoots = new Map<string, string | null>()
   private lastProcs: Proc[] = []
   private lastOwners = new Map<number, OwnerKey>()
@@ -66,7 +72,12 @@ export class Sampler {
       await system.sleep(this.firstGapMs)
       procs = parsePs(await system.run(BIN.ps, PS_ARGS))
     }
-    await Promise.all([this.refreshCwds(procs, now), this.refreshTop(now), this.refreshDocker(settings, now)])
+    const [hosts] = await Promise.all([
+      this.remote.refresh(this.allWorkspaces.map((w) => ({ id: w.id, name: w.name, hostId: w.hostId ?? null })), settings.remoteSeconds, now),
+      this.refreshCwds(procs, now),
+      this.refreshTop(now),
+      this.refreshDocker(settings, now)
+    ])
 
     const cpu = this.cpuPerProcess(procs, settings.intervalSeconds)
     const resolver = this.resolver(settings.includeOtherCheckouts)
@@ -74,7 +85,7 @@ export class Sampler {
     this.lastProcs = procs
     this.lastOwners = owners
     this.lastResolver = resolver
-    this.last = rollUp({
+    const local = rollUp({
       procs,
       owners,
       cpu,
@@ -85,6 +96,7 @@ export class Sampler {
       machine: await this.machine(),
       at: now
     })
+    this.last = hosts.length ? { ...local, hosts } : local
     return this.last
   }
 
@@ -179,10 +191,16 @@ export class Sampler {
     const missing = new Set(procs.filter((p) => this.cwds.get(p.pid)?.command !== p.command).map((p) => p.pid))
     const found = new Map<number, string>()
     const lsof = async (args: string[]) => {
+      if (system.platform !== 'darwin') return
       const out = await system.run(BIN.lsof, ['-a', '-d', 'cwd', '-Fn', '-w', ...args], { allowFail: true, timeout: 10_000 }).catch(() => '')
       for (const [pid, cwd] of parseLsof(out)) found.set(pid, cwd)
     }
-    if (full) {
+    if (system.platform !== 'darwin') {
+      // Linux: /proc/<pid>/cwd, readable for this user's processes only, like lsof.
+      if (full) this.at.fullLsof = now
+      const pids = full ? procs.map((p) => p.pid) : [...missing]
+      await Promise.all(pids.map((pid) => system.readlink(`/proc/${pid}/cwd`).then((cwd) => found.set(pid, cwd), () => undefined)))
+    } else if (full) {
       this.at.fullLsof = now
       await lsof(['-u', userInfo().username])
     } else {
@@ -198,7 +216,8 @@ export class Sampler {
   }
 
   private async refreshTop(now: number): Promise<void> {
-    if (now - this.at.top < 15_000) return
+    // Linux has no footprint: memory is RSS, and the used figure comes from /proc/meminfo.
+    if (system.platform !== 'darwin' || now - this.at.top < 15_000) return
     this.at.top = now
     const out = await system.run(BIN.top, ['-l', '1', '-stats', 'pid,mem', '-n', '5000'], { timeout: 10_000 }).catch(() => '')
     if (!out) return
@@ -229,11 +248,23 @@ export class Sampler {
   private async refreshOrca(now: number): Promise<void> {
     if (now - this.at.orca < 15_000 && this.orcaWorktrees.length) return
     this.at.orca = now
-    this.orcaWorktrees = await this.listWorktrees()
+    this.allWorkspaces = await this.listWorktrees()
+    // A remote worktree's path means nothing on this machine; its own host measures it.
+    this.orcaWorktrees = this.allWorkspaces.filter((w) => isLocalHost(w.hostId))
     this.gitRoots = new Map()
   }
 
   private async machine(): Promise<Machine> {
+    if (system.platform !== 'darwin') {
+      const [meminfo, pressure] = await Promise.all([system.readFile('/proc/meminfo').catch(() => ''), system.readFile('/proc/pressure/memory').catch(() => '')])
+      const mem = parseMeminfo(meminfo)
+      return {
+        memoryTotal: mem?.total ?? totalmem(),
+        memoryUsed: mem ? mem.total - mem.available : totalmem() - freemem(),
+        pressure: parsePressure(pressure),
+        cores: cpus().length
+      }
+    }
     const level = Number((await system.run(BIN.sysctl, ['-n', 'kern.memorystatus_vm_pressure_level']).catch(() => '1')).trim())
     return {
       memoryTotal: totalmem(),

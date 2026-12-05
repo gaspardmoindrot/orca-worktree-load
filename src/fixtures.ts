@@ -83,3 +83,36 @@ export function snapshot(cores = 10): Snapshot {
     at: 1
   })
 }
+
+// Linux: Orca is /opt/Orca/orca-ide with Chromium children; an agent and its MCP server in a
+// local worktree. Working directories come from /proc/<pid>/cwd.
+export const LINUX_PS = `
+    1     0   10:00   9000 /sbin/init
+  600     1    1:00 400000 /opt/Orca/orca-ide --no-sandbox
+  601   600    0:10  90000 /opt/Orca/orca-ide --type=renderer
+  700   600    0:01   5000 -bash
+  701   700    5:00 300000 claude
+  702   701    0:30  80000 node /home/me/.npm/_npx/x/node_modules/.bin/mcp-server-github
+`
+export const MEMINFO = 'MemTotal:       16777216 kB\nMemFree:         1048576 kB\nMemAvailable:   10485760 kB\n'
+export const PRESSURE = 'some avg10=12.50 avg60=3.00 avg300=1.00 total=1\nfull avg10=1.00 avg60=0.00 avg300=0.00 total=1\n'
+
+/** What `orca diagnostics memory --environment env-1 --json` answers: the server's own sample. */
+export const REMOTE_MEMORY = {
+  host: { totalMemory: 32 * 2 ** 30, usedMemory: 12 * 2 ** 30, memoryUsagePercent: 37.5, cpuCoreCount: 8 },
+  worktrees: [
+    {
+      worktreeId: 'wt-web',
+      worktreeName: 'web',
+      repoName: 'shop',
+      cpu: 40,
+      memory: 900 * 2 ** 20,
+      sessions: [
+        { sessionId: 's1', paneKey: null, pid: 10, cpu: 35, memory: 800 * 2 ** 20 },
+        { sessionId: 's2', paneKey: null, pid: 11, cpu: 5, memory: 100 * 2 ** 20 }
+      ],
+      history: []
+    },
+    { worktreeId: 'wt-docs', worktreeName: 'docs', repoName: 'shop', cpu: 0, memory: 0, sessions: [], history: [] }
+  ]
+}

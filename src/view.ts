@@ -1,6 +1,7 @@
 // What the panel and the status bar show, as plain data and HTML strings. Pure, so tests check it
 // without a browser; src/panel.ts only puts it on the page and handles clicks.
 import { isRunning, totalOf, type Kind, type OwnerLoad, type Snapshot } from './model'
+import type { RemoteHost, RemoteWorktree } from './remote'
 
 export function bytes(n: number): string {
   if (n >= 10 * 2 ** 30) return `${Math.round(n / 2 ** 30)} GB`
@@ -19,7 +20,7 @@ const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? o
 const BUSY = 3
 
 /** What a Stop ends, counted the way a person thinks of it. */
-export type Stoppable = { agents: Record<string, number>; mcp: number; devServers: number; other: number; containers: number }
+export type Stoppable = { agents: Record<string, number>; mcp: number; devServers: number; other: number; containers: number; terminals?: number }
 
 export type Group = { label: string; count: number; bytes: number }
 
@@ -33,12 +34,17 @@ export type Row = {
   cpu: string | null
   orca: boolean
   gone: boolean
+  /** On another host: no "Open in Orca", and Stop ends its terminals. */
+  remote?: boolean
   /** Where the memory goes, heaviest first. */
   groups: Group[]
   stoppable: Stoppable
 }
 
 export type Segment = { id: 'worktrees' | 'docker' | 'orca' | 'other'; label: string; bytes: number }
+
+/** A paired Orca server: its own memory, and its worktrees as it measures them. */
+export type HostView = { id: string; name: string; error: string | null; used: number | null; totalMemory: number; pressure: 'normal' | 'warning' | 'critical'; rows: Row[]; idle: string[] }
 
 export type View = {
   used: number | null
@@ -49,8 +55,42 @@ export type View = {
   idle: string[]
   other: Row[]
   gone: Row[]
+  /** Other hosts, by name. */
+  hosts: HostView[]
   /** The heaviest row, which the row bars are scaled to. */
   max: number
+}
+
+function remoteRow(w: RemoteWorktree, cores: number): Row {
+  const share = w.cpu / Math.max(1, cores)
+  const terminals = w.terminals.length
+  return {
+    key: w.key,
+    name: w.name,
+    summary: [plural(terminals, 'terminal'), w.repo].filter(Boolean).join(' · '),
+    bytes: w.memory,
+    cpu: share >= BUSY ? `${Math.round(share)}% CPU` : null,
+    orca: true,
+    gone: false,
+    remote: true,
+    groups: w.terminals
+      .map((t, i) => ({ label: `Terminal ${i + 1}`, count: 1, bytes: t.memory }))
+      .sort((a, b) => b.bytes - a.bytes),
+    stoppable: { agents: {}, mcp: 0, devServers: 0, other: 0, containers: 0, terminals }
+  }
+}
+
+function hostView(h: RemoteHost): HostView {
+  return {
+    id: h.id,
+    name: h.name,
+    error: h.error,
+    used: h.machine?.memoryUsed ?? null,
+    totalMemory: h.machine?.memoryTotal ?? 0,
+    pressure: h.machine?.pressure ?? 'normal',
+    rows: h.worktrees.map((w) => remoteRow(w, h.machine?.cores ?? 1)).sort((a, b) => b.bytes - a.bytes),
+    idle: h.idle
+  }
 }
 
 const KIND_LABELS: [Kind, string][] = [
@@ -139,6 +179,7 @@ export function buildView(s: Snapshot): View {
   const docker = s.dockerVm.memory + sum(gone)
   const used = s.machine.memoryUsed
   const rest = used !== null ? Math.max(0, used - inWorktrees - docker - s.orcaApp.memory) : s.other.memory
+  const hosts = (s.hosts ?? []).map(hostView)
   return {
     used,
     totalMemory: s.machine.memoryTotal,
@@ -153,27 +194,30 @@ export function buildView(s: Snapshot): View {
     idle: s.worktrees.filter((w) => w.orca && !isRunning(w)).map((w) => w.name).sort(),
     other: live.filter((r) => !r.orca).sort(byBytes),
     gone,
-    max: Math.max(1, ...rows.map((r) => r.bytes))
+    hosts,
+    max: Math.max(1, ...rows.map((r) => r.bytes), ...hosts.flatMap((h) => h.rows.map((r) => r.bytes)))
   }
 }
 
 /** "3 Claude sessions, 9 MCP servers and 2 containers": what a stop of these rows ends. */
 export function stopText(rows: readonly Row[]): string {
   const agents: Record<string, number> = {}
-  const n = { mcp: 0, devServers: 0, other: 0, containers: 0 }
+  const n = { mcp: 0, devServers: 0, other: 0, containers: 0, terminals: 0 }
   for (const r of rows) {
     for (const [tool, count] of Object.entries(r.stoppable.agents)) agents[tool] = (agents[tool] ?? 0) + count
     n.mcp += r.stoppable.mcp
     n.devServers += r.stoppable.devServers
     n.other += r.stoppable.other
     n.containers += r.stoppable.containers
+    n.terminals += r.stoppable.terminals ?? 0
   }
   const parts = [
     ...Object.entries(agents).map(([tool, count]) => plural(count, `${tool} session`)),
     n.mcp ? plural(n.mcp, 'MCP server') : '',
     n.devServers ? plural(n.devServers, 'dev server') : '',
     n.other ? plural(n.other, 'other process', 'other processes') : '',
-    n.containers ? plural(n.containers, 'container') : ''
+    n.containers ? plural(n.containers, 'container') : '',
+    n.terminals ? `what runs in ${plural(n.terminals, 'terminal')}` : ''
   ].filter(Boolean)
   if (parts.length === 0) return 'nothing'
   return parts.length === 1 ? parts[0] : `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}`
@@ -182,12 +226,13 @@ export function stopText(rows: readonly Row[]): string {
 /** The status bar item: memory of the running worktrees, coloured by macOS memory pressure. */
 export function statusBar(v: View, error?: string): { text: string; tone: 'neutral' | 'warning' | 'danger'; tooltip: string } {
   if (error && v.used === null) return { text: 'Worktrees: ?', tone: 'warning', tooltip: error }
-  const live = [...v.orca, ...v.other]
+  const live = [...v.orca, ...v.other, ...v.hosts.flatMap((h) => h.rows)]
   const heaviest = [...live].sort((a, b) => b.bytes - a.bytes)[0]
   // Orca shows the tooltip on one line: keep it short.
   const tooltip = [
     heaviest ? `Heaviest: ${heaviest.name} ${bytes(heaviest.bytes)}` : null,
-    v.used !== null ? `Mac: ${bytes(v.used)} of ${bytes(v.totalMemory)} used` : null,
+    v.used !== null ? `This machine: ${bytes(v.used)} of ${bytes(v.totalMemory)} used` : null,
+    v.hosts.length ? plural(v.hosts.length, 'other host') : null,
     'Click for details'
   ]
     .filter(Boolean)
@@ -236,7 +281,7 @@ function detail(r: Row): string {
       </div>`
     )
     .join('')
-  const open = r.orca ? `<div class="detail-actions"><button class="btn" data-open="${esc(r.key)}">${icon('open')}Open in Orca</button></div>` : ''
+  const open = r.orca && !r.remote ? `<div class="detail-actions"><button class="btn" data-open="${esc(r.key)}">${icon('open')}Open in Orca</button></div>` : ''
   return `<div class="detail"><div class="groups">${groups}</div>${open}</div>`
 }
 
@@ -252,20 +297,20 @@ function row(r: Row, max: number, ui: UiState): string {
         <span class="summary">${esc(r.summary)}${r.cpu ? ` · <span class="num">${r.cpu}</span>` : ''}</span>
         <span class="bar"><i style="width:${pct(r.bytes, max)}"></i></span>
       </button>
-      <span class="actions${ui.busy === id ? ' busy' : ''}">${stopButton(`data-stop="${esc(r.key)}"`, id, ui, 'Stop', `Stop what ${r.name} runs`)}</span>
+      <span class="actions${ui.busy === id ? ' busy' : ''}">${stopButton(`data-stop="${esc(r.key)}"`, id, ui, 'Stop', r.remote ? `Stop the terminals of ${r.name} on its host` : `Stop what ${r.name} runs`)}</span>
     </div>
     ${open ? detail(r) : ''}
   </div>`
 }
 
-function section(id: string, title: string, rows: Row[], max: number, ui: UiState, extra = ''): string {
+function section(id: string, title: string, rows: Row[], max: number, ui: UiState, extra = '', value?: string): string {
   if (rows.length === 0 && !extra) return ''
   const total = rows.reduce((n, r) => n + r.bytes, 0)
-  const stopAll = rows.length > 1 ? stopButton(`data-stop-section="${id}"`, `section:${id}`, ui, 'Stop all', `Stop all ${title.toLowerCase()}`) : ''
+  const stopAll = rows.length > 1 ? stopButton(`data-stop-section="${esc(id)}"`, `section:${id}`, ui, 'Stop all', `Stop all ${title.toLowerCase()}`) : ''
   return `<section>
     <div class="sec-head">
       <span class="sec-title">${esc(title)}</span>
-      <span class="sec-val num">${rows.length ? bytes(total) : ''}</span>
+      <span class="sec-val num">${value ?? (rows.length ? bytes(total) : '')}</span>
       <span class="sec-act">${stopAll}</span>
     </div>
     ${rows.map((r) => row(r, max, ui)).join('')}
@@ -290,10 +335,20 @@ function goneBanner(v: View, ui: UiState): string {
   </div>`
 }
 
-function idleLink(v: View, ui: UiState): string {
+function idleLink(v: Pick<View, 'idle'>, ui: UiState, id = ''): string {
   if (v.idle.length === 0) return ''
-  const list = ui.showIdle ? `<div class="idle-list">${v.idle.map(esc).join(' · ')}</div>` : ''
-  return `<button class="idle" data-show-idle aria-expanded="${ui.showIdle}">${ui.showIdle ? 'Hide' : plural(v.idle.length, 'idle worktree')}</button>${list}`
+  const shown = id ? ui.open.has(`idle:${id}`) : ui.showIdle
+  const list = shown ? `<div class="idle-list">${v.idle.map(esc).join(' · ')}</div>` : ''
+  const attr = id ? `data-toggle="idle:${esc(id)}"` : 'data-show-idle'
+  return `<button class="idle" ${attr} aria-expanded="${shown}">${shown ? 'Hide' : plural(v.idle.length, 'idle worktree')}</button>${list}`
+}
+
+function hostSection(h: HostView, max: number, ui: UiState): string {
+  const used = h.used !== null && h.totalMemory ? `${bytes(h.used)} / ${bytes(h.totalMemory)}` : ''
+  const pressure = h.pressure === 'normal' ? '' : ` · ${h.pressure === 'critical' ? 'critical' : 'high'}`
+  const error = h.error ? `<p class="host-note">${esc(h.error)}</p>` : h.rows.length ? '<p class="host-note">As the server measures it: each terminal with everything it started.</p>' : ''
+  const extra = `${error}${idleLink(h, ui, h.id)}${!h.error && h.rows.length === 0 && h.idle.length === 0 ? '<p class="host-note">No worktree is running anything.</p>' : ''}`
+  return section(`host:${h.id}`, h.name, h.rows, max, ui, extra || '<span></span>', `${used}${pressure}`)
 }
 
 export function render(v: View, ui: UiState): string {
@@ -304,7 +359,7 @@ export function render(v: View, ui: UiState): string {
   const pressure = v.pressure === 'normal' ? '' : `<span class="pressure ${v.pressure}">${v.pressure === 'critical' ? 'Critical' : 'High'} pressure</span>`
   return `<header>
       <div class="top">
-        <span class="label">Memory</span>${pressure}
+        <span class="label">This machine</span>${pressure}
         <span class="used"><b class="num">${bytes(used)}</b> / ${bytes(v.totalMemory)}</span>
       </div>
       <div class="stack">${bar}</div>
@@ -314,7 +369,8 @@ export function render(v: View, ui: UiState): string {
     ${goneBanner(v, ui)}
     ${section('orca', 'Orca worktrees', v.orca, v.max, ui, idleLink(v, ui))}
     ${section('other', 'Other checkouts', v.other, v.max, ui)}
-    ${v.orca.length + v.other.length === 0 ? '<p class="empty">No worktree is running anything.</p>' : ''}`
+    ${v.orca.length + v.other.length === 0 ? '<p class="empty">No worktree is running anything.</p>' : ''}
+    ${v.hosts.length ? `<div class="hosts-title">Other hosts</div>${v.hosts.map((h) => hostSection(h, v.max, ui)).join('')}` : ''}`
 }
 
 export function renderError(error: string): string {
@@ -417,4 +473,6 @@ section{padding:0 4px}
 .idle:hover{color:var(--fg)}
 .idle-list{margin:3px 8px 0 26px;font-size:11px;color:var(--muted)}
 .empty{color:var(--muted);text-align:center;margin:24px 12px}
+.hosts-title{margin:18px 12px 0;padding-top:10px;border-top:1px solid var(--line);font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+.host-note{margin:2px 8px 4px 26px;font-size:11px;color:var(--muted)}
 `

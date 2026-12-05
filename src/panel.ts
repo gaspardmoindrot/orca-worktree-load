@@ -63,8 +63,8 @@ async function stop(id: string, rows: Row[]): Promise<void> {
   busy = id
   draw()
   try {
-    const result = (await orca.plugin.request('load.stop', { keys: rows.map((r) => r.key) })) as { processes: number; containers: number; failed: string[] }
-    const done = result.processes || result.containers ? `Stopped ${what}.` : 'Nothing left to stop.'
+    const result = (await orca.plugin.request('load.stop', { keys: rows.map((r) => r.key) })) as { processes: number; containers: number; terminals?: number; failed: string[] }
+    const done = result.processes || result.containers || result.terminals ? `Stopped ${what}.` : 'Nothing left to stop.'
     say(result.failed.length ? `${done} Failed: ${result.failed[0]}` : done)
   } catch (e) {
     say(`Could not stop: ${e instanceof Error ? e.message : String(e)}`)
@@ -83,12 +83,13 @@ root.addEventListener('click', (event) => {
     if (open.has(key)) open.delete(key)
     else open.add(key)
   } else if (attr('data-stop') !== null) {
-    const row = [...view.orca, ...view.other].find((r) => r.key === attr('data-stop'))
+    const row = [...view.orca, ...view.other, ...view.hosts.flatMap((h) => h.rows)].find((r) => r.key === attr('data-stop'))
     if (row) void stop(`row:${row.key}`, [row])
     return
   } else if (attr('data-stop-section') !== null) {
     const id = attr('data-stop-section')!
-    void stop(`section:${id}`, id === 'orca' ? view.orca : id === 'other' ? view.other : view.gone)
+    const host = view.hosts.find((h) => `host:${h.id}` === id)
+    void stop(`section:${id}`, host ? host.rows : id === 'orca' ? view.orca : id === 'other' ? view.other : view.gone)
     return
   } else if (attr('data-open') !== null) {
     void orca.plugin.request('load.open', { path: attr('data-open') })

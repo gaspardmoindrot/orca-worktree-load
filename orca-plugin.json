@@ -4,7 +4,7 @@
   "id": "worktree-load",
   "name": "Worktree Load",
   "version": "0.6.0",
-  "description": "What each worktree costs your Mac: memory and CPU of its agents, MCP servers, dev servers and Docker containers, in Orca's right sidebar, with a Stop button per worktree. Local, no network. macOS.",
+  "description": "What each worktree costs: memory and CPU of its agents, MCP servers, dev servers and Docker containers, in Orca's right sidebar, with a Stop button per worktree. macOS and Linux, and the worktrees of paired Orca servers.",
   "author": {
     "name": "gaspardmoindrot",
     "url": "https://github.com/gaspardmoindrot"
@@ -79,6 +79,15 @@
         "description": "docker stats takes about 1.5 s. 0 turns Docker off.",
         "type": "integer",
         "default": 30,
+        "minimum": 0,
+        "maximum": 600
+      },
+      {
+        "key": "remoteSeconds",
+        "title": "Read other hosts every (seconds)",
+        "description": "Worktrees on paired Orca servers, as each server measures them. Each read asks every server for a process sweep. 0 turns it off.",
+        "type": "integer",
+        "default": 60,
         "minimum": 0,
         "maximum": 600
       },
